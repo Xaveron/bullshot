@@ -29,7 +29,23 @@ function range(v, def) {
   return [Math.min(a, b), Math.max(a, b)];
 }
 
+// Command-line flags override .env: --mode=5 --accounts=all → RUN_MODE / RUN_ACCOUNTS
+for (const a of process.argv.slice(2)) {
+  const m = a.match(/^--([a-z][a-z-]*)=(.*)$/i);
+  if (m) process.env[`RUN_${m[1].replace(/-/g, '_').toUpperCase()}`] = m[2];
+}
+
 loadEnv();
+
+// Timestamps in logs when not in an interactive terminal (server, log files).
+// LOG_TIMESTAMPS=1 forces them on, 0 forces them off (pm2 adds its own).
+const ts = process.env.LOG_TIMESTAMPS;
+if (ts === '1' || (ts !== '0' && !process.stdout.isTTY)) {
+  for (const k of ['log', 'error']) {
+    const orig = console[k].bind(console);
+    console[k] = (...args) => orig(`[${new Date().toLocaleString('sv-SE')}]`, ...args); // local time, YYYY-MM-DD HH:MM:SS
+  }
+}
 
 const CFG = {
   baseUrl:     process.env.BASE_URL || 'https://gemapi.bullshot.io',
@@ -49,6 +65,17 @@ const CFG = {
   autoMaxWait: num(process.env.AUTO_MAX_WAIT_SEC, 3600),
   autoCycles:  num(process.env.AUTO_CYCLES, 0), // 0 = infinite
   gemsReserve: num(process.env.AUTO_GEMS_RESERVE, 500), // mode 8: GEMS never spent
+  // Sent with every request, the same on any machine the bot runs on
+  userAgent:   process.env.USER_AGENT || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36',
+  // Non-interactive run (server / pm2): set RUN_MODE to skip the menu
+  run: {
+    mode:     num(process.env.RUN_MODE, 0),        // 1-8, 0 = ask in the menu
+    accounts: (process.env.RUN_ACCOUNTS || 'all').trim(), // all | 3 | 3-
+    quests:   (process.env.RUN_QUESTS || 'daily').trim(), // daily | weekly (modes 1, 4)
+    upgrades: list(process.env.RUN_UPGRADES),       // miningPower,energyCapacity,miningSpeed (modes 6, 8)
+    upgCount: num(process.env.RUN_UPGRADE_COUNT, 1),
+    shopItem: (process.env.RUN_SHOP_ITEM || '').trim(), // shop item id (modes 7, 8)
+  },
 };
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -62,7 +89,7 @@ function getHeaders(address, token) {
     'Content-Type': 'application/json',
     'Origin': 'https://gem.bullshot.io',
     'Referer': 'https://gem.bullshot.io/',
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36',
+    'User-Agent': CFG.userAgent,
     ...(address ? { 'X-Wallet-Address': address } : {}),
     ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
   };
@@ -545,13 +572,19 @@ async function autoLoop(indexes, buy = null) {
 }
 
 // ─── CLI ──────────────────────────────────────────────────────────────────────
-// Line queue: answers aren't lost even if input arrives before the question (e.g. via a pipe)
-const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: process.stdin.isTTY });
+// Line queue: answers aren't lost even if input arrives before the question (e.g. via a pipe).
+// Created only when the menu is used, so a server run doesn't touch stdin at all.
+let rl = null;
 const lines = [];
 const waiters = [];
-rl.on('line', l => (waiters.length ? waiters.shift()(l.trim()) : lines.push(l.trim())));
-rl.on('close', () => { while (waiters.length) waiters.shift()(null); });
+function openInput() {
+  rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: process.stdin.isTTY });
+  rl.on('line', l => (waiters.length ? waiters.shift()(l.trim()) : lines.push(l.trim())));
+  rl.on('close', () => { while (waiters.length) waiters.shift()(null); });
+}
+const closeInput = () => rl?.close();
 function ask(q) {
+  if (!rl) openInput();
   process.stdout.write(q);
   if (lines.length) return Promise.resolve(lines.shift());
   return new Promise(res => waiters.push(a => {
@@ -590,19 +623,16 @@ async function main() {
   console.log(`Usernames: ${CFG.usernames.length}`);
   console.log(`Ref code : ${CFG.refCode || '—'}`);
 
+  if (CFG.run.mode) return runFromConfig();
+
   const scope = await askChoice('Accounts:', ['One', 'All', 'From N to end']);
   let indexes = CFG.keys.map((_, i) => i);
   if (scope === 1) indexes = [(await askIndex('Account number', CFG.keys.length)) - 1];
   if (scope === 3) indexes = indexes.slice((await askIndex('Start from number', CFG.keys.length)) - 1);
 
-  const mode = await askChoice('Mode:', [
-    'Mining + Quests', 'Mining', 'Claim rewards', 'Quests',
-    'Auto 24/7 (claim + mining + quests in a loop)',
-    'Upgrades — spends GEMS', 'Shop — spends GEMS',
-    'Auto 24/7 + Upgrades + Shop (5+6+7) — spends GEMS',
-  ]);
+  const mode = await askChoice('Mode:', MODES);
   if (mode === 5) {
-    rl.close();
+    closeInput();
     return autoLoop(indexes);
   }
   if (mode === 8) {
@@ -620,7 +650,7 @@ async function main() {
     console.log(`   Shop    : ${shopItem ? `${shopItem.name} (${shopItem.price} GEMS)${shopItem.id === 'energy-pack' ? ' — every cycle' : ' — once'}` : 'none'}`);
     console.log(`   Reserve : ${reserve} GEMS are never spent (AUTO_GEMS_RESERVE in .env)`);
     const yes = await ask('Confirm? Type "yes": ');
-    rl.close();
+    closeInput();
     if (!isYes(yes)) return console.log('Cancelled.');
     return autoLoop(indexes, (upgTypes || shopItem) ? { upgTypes, upgCount, shopItem, reserve } : null);
   }
@@ -647,12 +677,60 @@ async function main() {
     const yes = await ask('Confirm? Type "yes": ');
     if (!isYes(yes)) {
       console.log('Cancelled.');
-      rl.close();
+      closeInput();
       return;
     }
   }
-  rl.close();
+  closeInput();
+  return runOnce(indexes, mode, { questMode, upgTypes, upgCount, shopItem });
+}
 
+const MODES = [
+  'Mining + Quests', 'Mining', 'Claim rewards', 'Quests',
+  'Auto 24/7 (claim + mining + quests in a loop)',
+  'Upgrades — spends GEMS', 'Shop — spends GEMS',
+  'Auto 24/7 + Upgrades + Shop (5+6+7) — spends GEMS',
+];
+
+// Server / pm2 run: everything comes from .env (RUN_*) or --flags, no questions asked.
+// Setting RUN_MODE is the confirmation, including for modes that spend GEMS.
+function runFromConfig() {
+  const r = CFG.run;
+  const fail = msg => { console.error(`[!] ${msg}`); process.exit(1); };
+  if (!(r.mode >= 1 && r.mode <= MODES.length)) fail(`RUN_MODE must be 1-${MODES.length}, got ${r.mode}`);
+
+  let indexes = CFG.keys.map((_, i) => i);
+  const acc = r.accounts.match(/^(\d+)(-)?$/);
+  if (acc) {
+    const n = Number(acc[1]);
+    if (n < 1 || n > CFG.keys.length) fail(`RUN_ACCOUNTS=${r.accounts}: there are ${CFG.keys.length} wallet(s)`);
+    indexes = acc[2] ? indexes.slice(n - 1) : [n - 1];
+  } else if (r.accounts.toLowerCase() !== 'all') {
+    fail(`RUN_ACCOUNTS must be all, N or N-, got "${r.accounts}"`);
+  }
+
+  const validTypes = UPGRADE_TYPES.map(t => t.type);
+  const bad = r.upgrades.filter(t => !validTypes.includes(t));
+  if (bad.length) fail(`RUN_UPGRADES: unknown ${bad.join(', ')} (use ${validTypes.join(', ')})`);
+  const upgTypes = r.upgrades.length ? r.upgrades : null;
+  const shopItem = r.shopItem ? SHOP_ITEMS.find(x => x.id === r.shopItem) : null;
+  if (r.shopItem && !shopItem) fail(`RUN_SHOP_ITEM: unknown "${r.shopItem}" (use ${SHOP_ITEMS.map(x => x.id).join(', ')})`);
+  if (r.mode === 6 && !upgTypes) fail('RUN_MODE=6 needs RUN_UPGRADES');
+  if (r.mode === 7 && !shopItem) fail('RUN_MODE=7 needs RUN_SHOP_ITEM');
+
+  const questMode = r.quests.toLowerCase() === 'weekly' ? 'weekly' : 'daily';
+  console.log(`Non-interactive run: mode ${r.mode} (${MODES[r.mode - 1]}) | accounts: ${r.accounts} (${indexes.length})`);
+
+  if (r.mode === 5) return autoLoop(indexes);
+  if (r.mode === 8) {
+    console.log(`Buying every cycle — upgrades: ${upgTypes ? `${upgTypes.join(', ')} × ${r.upgCount}` : 'none'} | shop: ${shopItem?.name || 'none'} | reserve: ${CFG.gemsReserve} GEMS`);
+    return autoLoop(indexes, (upgTypes || shopItem)
+      ? { upgTypes, upgCount: r.upgCount, shopItem, reserve: CFG.gemsReserve } : null);
+  }
+  return runOnce(indexes, r.mode, { questMode, upgTypes, upgCount: r.upgCount, shopItem });
+}
+
+async function runOnce(indexes, mode, { questMode, upgTypes, upgCount, shopItem }) {
   let totalGems = 0;
   const summary = [];
   for (let i = 0; i < indexes.length; i++) {
@@ -690,6 +768,11 @@ async function main() {
     summary.forEach(r => console.log(`  Account ${r.acc}: ${r.name} — bought ${r.ok}${r.detail ? ` | ${r.detail}` : ''}`));
   }
   console.log('\nDone.');
+}
+
+// pm2 / systemd / Ctrl+C: stop cleanly (positions keep mining on the server side)
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => { console.log(`\n${sig} received, stopping.`); process.exit(0); });
 }
 
 main().catch(e => {
